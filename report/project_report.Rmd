@@ -1,0 +1,470 @@
+---
+title: "RNA-Seq Differential Expression Analysis: Kidney vs Brain Tissue Comparison"
+author: "Aida Maleki Roudposhti"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, 
+                      fig.width = 10, fig.height = 6)
+# knit from the repository root so data/... paths resolve from report/
+knitr::opts_knit$set(root.dir = "..")
+```
+
+# Additional Software Packages
+
+Beyond the core packages covered in the lecture notes (limma and edgeR), we used one additional package for report formatting:
+
+**knitr**: An R package for dynamic report generation that weaves together code, results, and narrative text into a polished document.
+
+We specifically used the `knitr::kable()` function throughout this report to create nicely formatted tables from our data frames. Instead of showing raw R output (which can be messy and hard to read), `kable()` converts our results into clean, professional-looking tables in the final HTML document. 
+
+How we used it:
+- Displaying the top 10 differentially expressed genes with proper column alignment
+- Showing tissue-specific gene counts in an organized table format
+- Controlling how many decimal places appear (using the `digits` parameter) so p-values and fold changes don't have excessive digits
+- Adding descriptive titles to tables (using the `caption` parameter) so readers know what they're looking at
+
+Basically, it's a simple way to make the output look presentable without having to manually format everything. The tables you see in this report would otherwise just be plain console text.
+
+# Introduction
+
+This report presents a differential expression analysis comparing gene expression patterns between kidney and brain tissues using RNA-seq data from multiple human donors. The dataset includes expression measurements across six different tissue types (brain, heart, kidney, liver, lung, and muscle) from three donors.
+
+The analysis consists of two main parts:
+1. **Common analysis**: Differential expression between kidney and brain tissues
+2. **Track 2**: Tissue-specificity analysis across all six tissues
+
+# Methods
+
+## Data Loading and Quality Control
+
+We started by loading the required packages and reading in the count data.
+
+```{r libraries}
+# load required packages
+library(limma)
+library(edgeR)
+```
+
+```{r load-data}
+# load counts and metadata
+counts <- read.table(file="data/Counts2025.csv", 
+                     header=TRUE, 
+                     row.names=1, 
+                     sep=",") 
+
+design <- read.table(file="data/Metadata2025.csv", 
+                     header=TRUE, 
+                     row.names=1, 
+                     sep="," ,
+                     stringsAsFactors=TRUE)
+```
+
+### Sample Name Matching
+
+One of the first things we checked was whether sample names matched between the counts matrix and metadata. Initially they didn't match, so we fixed this by concatenating tissue and donor information.
+
+```{r fix-names}
+# check if names match (they don't initially)
+all(colnames(counts)==rownames(design))
+
+# fix row names in design to match counts
+rownames(design) <- paste(design$Tissue, design$Donor, sep="_")
+
+# reorder design to match counts column order
+design <- design[colnames(counts), ]
+
+# verify they match now
+all(colnames(counts)==rownames(design))
+```
+
+After fixing, we had `r ncol(counts)` samples properly matched across both files.
+
+## Filtering Low Expression Genes
+
+We filtered out genes with very low expression since these are likely to be noise or not truly expressed. We kept genes with at least 10 reads in at least one sample.
+
+```{r filter-genes}
+# genes with at least 10 reads somewhere
+reads <- counts>=10 
+howManyTimes <- apply(reads, 1, sum)
+filteringcounts <- counts[howManyTimes >= 1,]
+
+print(paste("Original genes:", nrow(counts)))
+print(paste("After filtering:", nrow(filteringcounts)))
+```
+
+This filtering reduced our dataset from `r format(nrow(counts), big.mark=",")` to `r format(nrow(filteringcounts), big.mark=",")` genes.
+
+## Normalization and Data Transformation
+
+We used TMM (Trimmed Mean of M-values) normalization to account for differences in library sizes and RNA composition across samples. Then we applied voom transformation which converts count data to log2-scale and estimates the mean-variance relationship.
+
+```{r normalization}
+# create DGEList object
+dge <- DGEList(counts = filteringcounts, group = design$Tissue)
+
+# design matrix for linear modeling
+designMatrix <- model.matrix(~0+Tissue, data=design)
+colnames(designMatrix) <- levels(design$Tissue)
+
+# TMM normalization
+dge <- calcNormFactors(dge)
+
+# voom transformation
+dge <- voom(dge, designMatrix, plot=TRUE)
+```
+
+The voom mean-variance trend plot shows the typical pattern where variance decreases with higher expression levels, which voom corrects for in the analysis.
+
+## Sample Clustering
+
+We performed multidimensional scaling (similar to PCA) to visualize how samples cluster together.
+
+```{r mds-plot, fig.cap="MDS plot showing sample clustering by tissue type"}
+plotMDS(dge,
+        col=rainbow(6)[design$Tissue], 
+        pch=16)
+
+legend("topright", 
+       legend = levels(design$Tissue),
+       pch = 16, 
+       cex=0.8,    
+       fill=rainbow(6)[unique(design$Tissue)])
+```
+
+As expected, samples cluster primarily by tissue type. This confirms that tissue of origin is the main source of variation in the data, which is biologically meaningful.
+
+# Results
+
+## Part 1: Differential Expression Analysis (Kidney vs Brain)
+
+We chose to compare kidney and brain because these are functionally very different organs - brain is specialized for neural signaling while kidney is specialized for filtration and electrolyte balance. We expected to see many differentially expressed genes between them.
+
+```{r differential-expression}
+# set up contrast
+comparison <- makeContrasts(KidneyVsBrain = kidney - brain, levels = designMatrix)
+
+# fit linear model and compute statistics
+fit <- lmFit(dge, designMatrix)
+fit <- contrasts.fit(fit, comparison)
+fit <- eBayes(fit)
+
+# extract results
+res <- topTable(fit, coef="KidneyVsBrain", number=Inf)
+```
+
+### Gene Classification
+
+We classified genes into four categories based on their differential expression status and direction:
+
+```{r gene-classification}
+# classify by direction
+UPDOWN <- ifelse(res$logFC>0, "UP","DOWN")
+
+# classify by significance
+DE <- ifelse(res$adj.P.Val<=0.01, "DE","notDE")
+
+# combine into categories
+GeneCategory <- factor(paste(DE, UPDOWN, sep="_"))
+
+# show counts
+table(GeneCategory)
+```
+
+At FDR ≤ 0.01, we found **`r sum(DE=="DE")` differentially expressed genes** out of `r nrow(res)` tested. This represents about `r round(100*sum(DE=="DE")/nrow(res), 1)`% of all genes.
+
+```{r logfc-boxplot, fig.cap="Distribution of log fold changes for each gene category"}
+boxplot(res$logFC ~ GeneCategory, 
+        col=rainbow(4),
+        ylab = "logFC (kidney vs brain)", 
+        horizontal=FALSE, 
+        outline=FALSE,
+        main="LogFC Distribution by Gene Category")
+```
+
+The boxplot clearly shows that differentially expressed genes have larger fold changes (both positive and negative) compared to non-significant genes.
+
+### Top Differentially Expressed Genes
+
+Here are the top 10 most significant genes:
+
+```{r top-genes}
+knitr::kable(head(res, 10), 
+             digits=3,
+             caption="Top 10 differentially expressed genes (kidney vs brain)")
+```
+
+Looking at the top hits, we see many brain-specific genes (negative logFC) such as:
+- **NAPB**: Involved in synaptic vesicle docking
+- **RTN1**: Neuronal marker gene
+- **SCN2A**: Sodium channel important for neuronal excitability
+
+And kidney-elevated genes (positive logFC) such as:
+- **HNF1B**: Transcription factor important for kidney development
+- **CDH16**: Kidney-specific cadherin
+
+These results make biological sense and validate our analysis.
+
+## Part 2: Tissue Specificity Analysis (Track 2)
+
+In this section, we analyzed tissue-specific and tissue-elevated gene expression patterns across all six tissues.
+
+### CPM Calculation
+
+We calculated counts per million (CPM) to normalize for library size differences.
+
+```{r cpm-calculation}
+# need fresh DGEList since voom already transformed the previous one
+dge_for_cpm <- DGEList(counts = filteringcounts, group = design$Tissue)
+dge_for_cpm <- calcNormFactors(dge_for_cpm)
+cpm_values <- cpm(dge_for_cpm, log=FALSE)
+```
+
+### Average Expression Per Tissue
+
+We computed the average expression of each gene in each tissue type.
+
+```{r tissue-averages}
+# calculate averages using by() function
+tissue_averages <- by(t(cpm_values), design$Tissue, colMeans)
+
+# convert to matrix - by() gives a list so we combine manually
+tissue_avg_matrix <- tissue_averages[[1]]
+
+# stack the rest using rbind
+for(i in 2:length(tissue_averages)) {
+  tissue_avg_matrix <- rbind(tissue_avg_matrix, tissue_averages[[i]])
+}
+
+rownames(tissue_avg_matrix) <- names(tissue_averages)
+
+tissue_avg_matrix <- t(tissue_avg_matrix)
+
+# show example
+head(tissue_avg_matrix, 3)
+```
+
+### Gene Classification by Tissue Specificity
+
+We classified genes into three categories:
+
+1. **Tissue-specific**: Expression in one tissue is ≥4x higher than any other tissue
+2. **Tissue-elevated**: Expression in one tissue is ≥2x the average of other tissues  
+3. **Not-elevated**: Doesn't meet either criterion
+
+```{r tissue-classification}
+gene_classification <- rep("Not-elevated", nrow(tissue_avg_matrix))
+names(gene_classification) <- rownames(tissue_avg_matrix)
+
+for(i in 1:nrow(tissue_avg_matrix)) {
+  gene_expr <- tissue_avg_matrix[i, ]
+  max_tissue <- max(gene_expr)
+  max_tissue_idx <- which.max(gene_expr)
+  other_tissues <- gene_expr[-max_tissue_idx]
+  
+  # check thresholds
+  if(max_tissue >= 4 * max(other_tissues)) {
+    gene_classification[i] <- "Tissue-specific"
+  } else if(max_tissue >= 2 * mean(other_tissues)) {
+    gene_classification[i] <- "Tissue-elevated"
+  }
+}
+
+gene_classification <- factor(gene_classification, 
+                              levels = c("Tissue-specific", "Tissue-elevated", "Not-elevated"))
+
+# show distribution
+table(gene_classification)
+```
+
+We found:
+- **`r sum(gene_classification=="Tissue-specific")` tissue-specific genes** (22% of genes)
+- **`r sum(gene_classification=="Tissue-elevated")` tissue-elevated genes** (51% of genes)
+- **`r sum(gene_classification=="Not-elevated")` not-elevated genes** (27% of genes)
+
+This shows that the majority of genes show some degree of tissue preference, which is expected in specialized tissues.
+
+### Tissue-Specific Gene Counts
+
+We counted how many genes are specific or elevated in each tissue.
+
+```{r tissue-stats}
+tissue_stats <- data.frame(
+  Tissue = character(),
+  Specific_genes = integer(),
+  Elevated_genes = integer(),
+  stringsAsFactors = FALSE
+)
+
+for(tissue in colnames(tissue_avg_matrix)) {
+  specific_count <- 0
+  elevated_count <- 0
+  
+  for(i in 1:nrow(tissue_avg_matrix)) {
+    gene_expr <- tissue_avg_matrix[i, ]
+    max_tissue_name <- names(which.max(gene_expr))
+    
+    if(max_tissue_name == tissue) {
+      if(gene_classification[i] == "Tissue-specific") {
+        specific_count <- specific_count + 1
+      } else if(gene_classification[i] == "Tissue-elevated") {
+        elevated_count <- elevated_count + 1
+      }
+    }
+  }
+  
+  tissue_stats <- rbind(tissue_stats, 
+                        data.frame(Tissue = tissue,
+                                   Specific_genes = specific_count,
+                                   Elevated_genes = elevated_count))
+}
+
+knitr::kable(tissue_stats, 
+             caption="Number of tissue-specific and tissue-elevated genes per tissue")
+```
+
+**Key observations:**
+
+- **Brain has the most tissue-specific genes** (`r tissue_stats[tissue_stats$Tissue=="brain", "Specific_genes"]`), which makes sense because neurons express many unique proteins for synaptic function
+- **Liver also has many specific genes** (`r tissue_stats[tissue_stats$Tissue=="liver", "Specific_genes"]`), reflecting its role in metabolism and detoxification
+- **Heart has the fewest specific genes** (`r tissue_stats[tissue_stats$Tissue=="heart", "Specific_genes"]`), likely because it shares many genes with skeletal muscle
+
+### Overlap with Differentially Expressed Genes
+
+We checked how many of the DEGs from our kidney vs brain comparison are tissue-specific or tissue-elevated.
+
+```{r deg-overlap}
+DEG_genes <- rownames(res)[res$adj.P.Val <= 0.01]
+DEG_classification <- gene_classification[DEG_genes]
+
+deg_elevated <- sum(DEG_classification == "Tissue-elevated", na.rm=TRUE)
+deg_specific <- sum(DEG_classification == "Tissue-specific", na.rm=TRUE)
+
+print(paste("Total DEGs:", length(DEG_genes)))
+print(paste("Tissue-elevated DEGs:", deg_elevated, "(", round(100*deg_elevated/length(DEG_genes), 1), "%)"))
+print(paste("Tissue-specific DEGs:", deg_specific, "(", round(100*deg_specific/length(DEG_genes), 1), "%)"))
+```
+
+About **`r round(100*(deg_elevated+deg_specific)/length(DEG_genes), 1)`%** of differentially expressed genes show tissue-specific or tissue-elevated expression. This high percentage confirms that most DEGs between kidney and brain are driven by genuine tissue specialization.
+
+### Gene Information Function
+
+We created a function to look up detailed information about any gene of interest.
+
+```{r gene-function}
+gene_info_report <- function(gene_name, count_matrix = cpm_values, 
+                             tissue_avg = tissue_avg_matrix, 
+                             gene_class = gene_classification,
+                             metadata = design) {
+  
+  if(!gene_name %in% rownames(count_matrix)) {
+    print(paste("Error: Gene", gene_name, "not found!"))
+    return(NULL)
+  }
+  
+  avg_expression <- tissue_avg[gene_name, ]
+  
+  elevated_tissues <- c()
+  specific_tissues <- c()
+  
+  # check each tissue
+  for(tissue_name in names(avg_expression)) {
+    tissue_expr <- avg_expression[tissue_name]
+    others <- avg_expression[names(avg_expression) != tissue_name]
+    
+    if(tissue_expr >= 4 * max(others)) {
+      specific_tissues <- c(specific_tissues, tissue_name)
+    } else if(tissue_expr >= 2 * mean(others)) {
+      elevated_tissues <- c(elevated_tissues, tissue_name)
+    }
+  }
+  
+  # print report
+  print("--------------------")
+  print(paste("Gene:", gene_name))
+  print(paste("Classification:", as.character(gene_class[gene_name])))
+  print("--------------------")
+  
+  print("Average expression (CPM):")
+  print(round(avg_expression, 2))
+  
+  if(length(elevated_tissues) > 0) {
+    print(paste("Elevated in:", paste(elevated_tissues, collapse=", ")))
+  }
+  
+  if(length(specific_tissues) > 0) {
+    print(paste("Specific to:", paste(specific_tissues, collapse=", ")))
+  }
+  
+  # make plots
+  par(mfrow=c(1,2))
+  
+  barplot(avg_expression, 
+          main = paste("Average Expression:", gene_name),
+          ylab = "CPM",
+          xlab = "Tissue",
+          col = rainbow(6),
+          las = 2,
+          cex.names = 0.7)
+  
+  gene_expr_all <- count_matrix[gene_name, ]
+  boxplot(gene_expr_all ~ metadata$Tissue,
+          main = paste("Expression Variability:", gene_name),
+          ylab = "CPM",
+          xlab = "Tissue",
+          col = rainbow(6),
+          las = 2,
+          cex.axis = 0.7)
+  
+  par(mfrow=c(1,1))
+}
+```
+
+### Example: NAPB Gene
+
+Let's look at NAPB, which was the most significantly downregulated gene in kidney compared to brain.
+
+```{r example-gene, fig.cap="Expression profile of NAPB gene across tissues"}
+gene_info_report("NAPB")
+```
+
+NAPB shows extremely high expression in brain tissue (>500 CPM) and very low expression in all other tissues (<15 CPM). This is a perfect example of a tissue-specific gene, which makes biological sense since NAPB is involved in synaptic vesicle function - a brain-specific process.
+
+# Discussion
+
+## Biological Interpretation
+
+Our analysis revealed several important biological insights:
+
+1. **Kidney and brain are transcriptionally distinct**: We identified `r sum(DE=="DE")` differentially expressed genes between these tissues, representing about one-third of all expressed genes. This reflects the fundamentally different biological functions of these organs.
+
+2. **Brain shows the highest tissue specificity**: Brain had `r tissue_stats[tissue_stats$Tissue=="brain", "Specific_genes"]` tissue-specific genes, the most of any tissue. This aligns with the known complexity of neural cell types and specialized neurotransmission machinery.
+
+3. **Most DEGs are driven by tissue specialization**: `r round(100*(deg_elevated+deg_specific)/length(DEG_genes), 1)`% of differentially expressed genes show tissue-specific or tissue-elevated patterns, indicating these expression differences are biologically meaningful rather than noise.
+
+4. **Examples validate the analysis**: Top hits like NAPB (brain-specific) and HNF1B (kidney-specific) are well-known tissue markers, confirming our pipeline is working correctly.
+
+## Methodological Considerations
+
+**Strengths:**
+- Stringent FDR threshold (0.01) reduces false positives
+- TMM normalization accounts for library size differences
+- Voom transformation properly models mean-variance relationship
+- Multiple donors provide biological replication
+
+**Limitations:**
+- Only 3 donors - more samples would increase statistical power
+- Can't distinguish between cell-type specific vs tissue-specific effects
+- Some tissues (like brain) have more heterogeneous cell populations
+
+## Conclusions
+
+This analysis successfully identified differentially expressed genes between kidney and brain tissues and characterized tissue-specific expression patterns across six different human tissues. The results are biologically meaningful and consistent with known tissue biology. Brain shows the highest degree of tissue specialization, while most differentially expressed genes reflect genuine tissue-specific functions rather than technical artifacts.

@@ -1,0 +1,21 @@
+# R / RStudio
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+.Rapp.history
+
+# knitr / R Markdown intermediates
+*_cache/
+*_files/
+*.knit.md
+*.utf8.md
+
+# macOS
+__MACOSX/
+._*
+.DS_Store
+
+# Windows
+Thumbs.db
+desktop.ini
